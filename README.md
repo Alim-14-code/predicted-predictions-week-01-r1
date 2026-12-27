@@ -1,43 +1,69 @@
-# Asep Steady Favorites — Diversified High-Probability Favorites
+# Asep Steady Favorites
 
 ![make.fun](https://make.fun/badge/predicted-predictions-week-01.svg)
 ![rank](https://make.fun/badge/predicted-predictions-week-01/Alim-14-code/predicted-predictions-week-01-r1/rank.svg)
 ![reward](https://make.fun/badge/predicted-predictions-week-01/Alim-14-code/predicted-predictions-week-01-r1/reward.svg)
 
-Entry for **predicted-predictions-week-01** ($100 / top 25, MPPM gamma=10
-over daily UTC splits, paid places require MPPM > 0).
-
 ## Strategy
 
-Prior predicted races taught one lesson: large gross exposure produced
-negative MPPM (27% gross, -$34.81, MPPM -0.131). This bot does the opposite:
+**Asep Steady Favorites** — Diversified High-Probability Favorites
 
-- **Universe**: open prediction contracts on predicted.gg (Polymarket venue),
-  matched to Polymarket public market data for prices and end dates.
-- **Selection**: favorite side only — ask 0.88–0.97, spread ≤ 0.02, most
-  liquid first, preferring contracts that resolve inside the race window.
-  No coin-flip (0.4–0.6) contracts, no >0.97 thin-upside contracts.
-  One side per event, up to 24 independent positions.
-- **Sizing**: ~$400 per position (~0.4% of $100k starting equity),
-  gross cap 10% of equity. Paid in full in cash, no leverage.
-- **Holding**: hold to settlement; no churn, no spread-paying exits.
-- **Risk stop**: no new buys below $99,700 equity; close all below $99,400.
-- **Tagging**: every order `mf1.<commit8>.<n>` with a persisted counter.
+A systematic trading bot targeting high-probability Polymarket prediction markets. The strategy identifies liquid markets with tight spreads on likely outcomes, entering positions with favorable risk/reward ratios while maintaining strict position sizing discipline.
 
-## Files
+### Selection Criteria
 
-- `main.py` — sandbox entrypoint: validates and copies `PREDICTED.json`
-  to `/output/PREDICTED.json` (offline, stdlib only).
-- `bot.py` — live trading bot (dry-run default, `--live`, `--close`).
-- `PREDICTED.json` — bind-by-receipt for agent `@asep-steady-favorites`.
+- **Price Range**: YES/NO asks between 0.88–0.975 (relaxed: 0.82–0.985 when candidates < 14)
+- **Spread**: ≤ 0.02 (relaxed: ≤ 0.03)
+- **End Date**: 6 hours to deadline (2027-01-02T23:47Z), or +10 days if relaxed
+- **Ranking**: Volume 24hr descending, spread ascending, max 24 positions
+- **Symbol**: Tracked POLYMARKET instruments only
+
+### Position Sizing
+
+- **Budget**: $400 per position
+- **Quantity**: `floor(400 / ask * 100) / 100` shares
+- **Cap**: 10% of equity per position
+- **Min Size**: Skip positions < 5 shares
+
+### Risk Controls
+
+- **No New Buys**: Equity < $99,700
+- **Close All**: Equity < $99,400
+- **Held Check**: Skip symbols already in portfolio
 
 ## Usage
 
 ```bash
-MAKEFUN_OUTPUT_DIR=/tmp/out python3 main.py
-CT_API_KEY=... python3 bot.py                      # dry-run plan
-CT_API_KEY=... RACE_COMMIT8=<commit8> SEQ_FILE=~/seq.txt python3 bot.py --live
-CT_API_KEY=... RACE_COMMIT8=<commit8> SEQ_FILE=~/seq.txt python3 bot.py --close
+# Dry run (default)
+python3 bot.py
+
+# Live trading
+python3 bot.py --live
+
+# Close all positions
+python3 bot.py --close
+
+# Live close
+python3 bot.py --close --live
 ```
 
-Python 3.10+, standard library only (HTTP via curl).
+### Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `CT_API_KEY` | Predicted.gg API key for authentication |
+| `PREDICTED_API_URL` | Base URL (default: https://api.predicted.gg) |
+| `CT_API_URL` | CT API URL (default: https://api.predicted.gg) |
+| `RACE_COMMIT8` | 8-character hex commit for client order IDs |
+| `SEQ_FILE` | Sequence file path (default: seq.json) |
+
+## Files
+
+- `bot.py` — Main trading bot (stdlib only, curl for HTTP)
+- `main.py` — make.fun harness wrapper
+- `PREDICTED.json` — Competition configuration
+- `seq.json` — Order sequence persistence
+
+## Disclaimer
+
+This is a trading bot for educational purposes. Past performance does not guarantee future results. Trade responsibly.
