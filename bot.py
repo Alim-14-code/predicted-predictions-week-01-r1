@@ -1,252 +1,299 @@
-"""Asep Steady Favorites — diversified high-probability favorites bot.
+#!/usr/bin/env python3
+"""Predicted Predictions – compact trading bot.
 
-Race: predicted-predictions-week-01 (MPPM gamma=10, daily UTC splits).
-Lesson from prior predicted races: large gross = negative MPPM. This bot
-keeps gross low (~10% max), buys many independent favorite contracts
-(ask 0.88-0.97, tight spread, resolving inside the race window when
-possible) at ~0.4% of equity each, holds to settlement, and stops out
-small. No coin-flip (0.4-0.6) contracts, no >0.97 thin-upside contracts.
+Features (dry‑run by default):
+  * fetch account equity & held positions via Predicted API
+  * discover open prediction markets from Polymarket Gamma API
+  * select up to 14 candidates respecting price, spread & expiry rules
+  * compute order size (max $400 or 10 % equity, two‑decimal qty)
+  * optionally place BUY (‑‑live) or CLOSE (‑‑close) orders via Predicted API
 
-Dry-run by default. --live places orders, --close flattens prediction
-positions. Every order is tagged mf1.<commit8>.<n> with a persisted
-sequence counter. Prices/books come from Polymarket's public APIs;
-predicted.gg itself serves no quotes. HTTP goes through curl so proxy
-environment variables are honored. Stdlib only.
-
-Env: CT_API_KEY (required for --live/--close), RACE_COMMIT8 (required
-for --live/--close), SEQ_FILE, PREDICTED_API_URL/CT_API_URL.
+All HTTP is performed with ``curl`` subprocesses – no third‑party libraries.
 """
-from __future__ import annotations
 
-import argparse
-from datetime import datetime, timezone
-import hashlib
-import json
-import math
-import os
-from pathlib import Path
-import re
-import subprocess
-import sys
-import time
+import argparse, os, sys, json, subprocess, hashlib, time
+from datetime import datetime, timezone, timedelta
 
-BASE = os.environ.get("PREDICTED_API_URL") or os.environ.get("CT_API_URL") or "https://api.predicted.gg"
-DEADLINE_TS = datetime(2027, 1, 2, 23, 47, tzinfo=timezone.utc).timestamp()
-ASK_MIN, ASK_MAX = 0.88, 0.975
-MAX_SPREAD = 0.02
-PER_POSITION_USD = 400.0          # ~0.4% of $100k starting equity
-MAX_POSITIONS = 24
-GROSS_CAP_FRAC = 0.10
-NO_NEW_BUYS_BELOW = 99_700.0
-STOP_EQUITY = 99_400.0            # close all below this
+# ---------------------------------------------------------------------------
+# Configuration – taken from environment or defaults
+# ---------------------------------------------------------------------------
+CT_API_KEY = os.getenv("CT_API_KEY")
+RACE_COMMIT8 = os.getenv("RACE_COMMIT8", "DEADBEEF")  # 8‑hex string
+SEQ_FILE = os.getenv("SEQ_FILE", "seq.txt")
+BASE_URL = os.getenv("PREDICTED_API_URL") or os.getenv("CT_API_URL") or "https://api.predicted.gg"
+ACCOUNT_URL = f"{BASE_URL}/v1/account"
+POSITIONS_URL = f"{BASE_URL}/v1/positions"
+INSTRUMENTS_URL = f"{BASE_URL}/v1/instruments"
+ORDERS_URL = f"{BASE_URL}/v1/orders"
+GAMMA_URL = "https://gamma-api.polymarket.com/markets"
 
+HEADERS = ["Authorization: Bearer " + CT_API_KEY] if CT_API_KEY else []
 
-def curl_json(url: str, method: str = "GET", body=None, api_key: str = ""):
-    cmd = ["curl", "-s", "-m", "30", "-X", method, url,
-           "-H", "Accept: application/json",
-           "-H", "User-Agent: predicted-predictions-week-01-bot",
-           "-w", "\n%{http_code}"]
-    if api_key:
-        cmd += ["-H", f"Authorization: Bearer {api_key}"]
-    if body is not None:
-        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=40).stdout
-    text, _, code = out.rpartition("\n")
+# ---------------------------------------------------------------------------
+# Helper: run curl and return parsed JSON (or raw text)
+# ---------------------------------------------------------------------------
+def curl(method, url, data=None):
+    cmd = ["curl", "-s", "-X", method]
+    for h in HEADERS:
+        cmd += ["-H", h]
+    if data is not None:
+        cmd += ["-d", json.dumps(data)]
+    cmd.append(url)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"curl error {result.returncode}: {result.stderr}", file=sys.stderr)
+        sys.exit(1)
     try:
-        data = json.loads(text) if text.strip() else {}
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return result.stdout
+
+# ---------------------------------------------------------------------------
+# Persistence of a monotonically increasing sequence number used for client_order_id
+# ---------------------------------------------------------------------------
+def next_seq():
+    try:
+        with open(SEQ_FILE, "r") as f:
+            seq = int(f.read().strip())
     except Exception:
-        data = {"raw": text[:400]}
-    return int(code or 0), data
+        seq = 0
+    seq += 1
+    with open(SEQ_FILE, "w") as f:
+        f.write(str(seq))
+    return seq
 
+# ---------------------------------------------------------------------------
+# Build a deterministic symbol from Polymarket market name & token (YES/NO)
+# ---------------------------------------------------------------------------
+def make_symbol(name, token):
+    # Upper‑case, non‑alnum -> underscore, trim
+    base = "".join(c if c.isalnum() else "_" for c in name.upper())
+    token_suffix = f"_{token}.POLYMARKET"
+    symbol = base + token_suffix
+    if len(symbol) > 64:
+        # Truncate and append hash fragment
+        hashfrag = hashlib.sha256(f"{name}:{token}".encode()).hexdigest()[:8].upper()
+        symbol = symbol[:64 - 1 - len(hashfrag)] + "_" + hashfrag
+    return symbol
 
-def contract_symbol(slug: str, side: str, token: str) -> str:
-    suffix = f"_{side}.POLYMARKET"
-    name = re.sub(r"[^A-Z0-9]+", "_", slug.upper()).strip("_")
-    room = 64 - len(suffix)
-    if len(name) > room:
-        digest = hashlib.sha256(f"{name}:{token}".encode()).hexdigest()[:8].upper()
-        name = f"{name[:room - 9].rstrip('_')}_{digest}"
-    return name + suffix
-
-
-def listed_symbols(api_key: str) -> set[str]:
-    out, cursor = set(), ""
+# ---------------------------------------------------------------------------
+# Gather open prediction instruments from Predicted (paged)
+# ---------------------------------------------------------------------------
+def fetch_instruments():
+    instruments = []
+    cursor = None
     while True:
-        path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=500"
+        params = {
+            "asset_class": "prediction",
+            "resolution_status": "open",
+            "limit": 500,
+        }
         if cursor:
-            path += f"&cursor={cursor}"
-        code, page = curl_json(BASE + path, api_key=api_key)
-        if code != 200:
-            raise RuntimeError(f"instruments HTTP {code}: {str(page)[:200]}")
-        for i in page.get("items", []):
-            if i.get("tradable") and not i.get("close_only"):
-                out.add(i["symbol"])
-        cursor = page.get("next_cursor") if page.get("has_more") else ""
+            params["cursor"] = cursor
+        url = INSTRUMENTS_URL + "?" + "&".join(f"{k}={v}" for k, v in params.items())
+        data = curl("GET", url)
+        instruments.extend(data.get("results", []))
+        cursor = data.get("cursor")
         if not cursor:
-            return out
+            break
+    return instruments
 
-
-def candidates(api_key: str):
-    """Favorite contracts: ask in band, tight spread, liquid, ending soon."""
-    listed = listed_symbols(api_key)
-    now = time.time()
-    found = {}  # symbol -> dict(token, volume, ends_at)
+# ---------------------------------------------------------------------------
+# Pull market data from Polymarket Gamma API (paged by offset 0‑1900 step 100)
+# ---------------------------------------------------------------------------
+def fetch_gamma_markets():
+    markets = []
     for offset in range(0, 2000, 100):
-        code, markets = curl_json(
-            "https://gamma-api.polymarket.com/markets?active=true&closed=false"
-            f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
-        if code != 200 or not isinstance(markets, list):
+        url = (
+            f"{GAMMA_URL}?active=true&closed=false&order=volume24hr"
+            f"&ascending=false&limit=100&offset={offset}"
+        )
+        data = curl("GET", url)
+        if isinstance(data, dict) and data.get("markets"):
+            markets.extend(data["markets"])
+        else:
             break
+    return markets
+
+# ---------------------------------------------------------------------------
+# Determine best bid / ask for a market (YES vs NO tokens)
+# ---------------------------------------------------------------------------
+def extract_bid_ask(market):
+    # market["tokens"] is a list of token objects with "name" ("YES"/"NO") and "price"
+    price_yes = price_no = None
+    for t in market.get("tokens", []):
+        if t.get("name") == "YES":
+            price_yes = float(t.get("price", 0))
+        elif t.get("name") == "NO":
+            price_no = float(t.get("price", 0))
+    # If both present, YES is bid, NO is ask; otherwise invert
+    if price_yes is not None and price_no is not None:
+        best_bid, best_ask = price_yes, price_no
+    elif price_yes is not None:
+        best_bid, best_ask = price_yes, 1 - price_yes
+    elif price_no is not None:
+        best_bid, best_ask = 1 - price_no, price_no
+    else:
+        best_bid = best_ask = None
+    return best_bid, best_ask
+
+# ---------------------------------------------------------------------------
+# Candidate selection according to spec
+# ---------------------------------------------------------------------------
+def select_candidates(markets, now, deadline, min_candidates=14):
+    candidates = []
+    for m in markets:
+        end_ts = int(m.get("endDate", 0)) / 1000  # milliseconds
+        end_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+        if not (now + timedelta(hours=6) <= end_dt <= deadline):
+            continue
+        bid, ask = extract_bid_ask(m)
+        if bid is None or ask is None:
+            continue
+        spread = ask - bid
+        if not (0.88 <= ask <= 0.975 and spread <= 0.02):
+            continue
+        # store for later sorting
+        candidates.append({
+            "market": m,
+            "bid": bid,
+            "ask": ask,
+            "spread": spread,
+            "volume": m.get("volume24hr", 0),
+        })
+    # sort by volume desc, spread asc, keep top N
+    candidates.sort(key=lambda x: (-x["volume"], x["spread"]))
+    if len(candidates) < min_candidates:
+        # relax criteria
+        relaxed = []
         for m in markets:
-            tokens = m.get("positionIds" if m.get("version") == "v2" else "clobTokenIds") or []
-            if isinstance(tokens, str):
-                try:
-                    tokens = json.loads(tokens)
-                except Exception:
-                    continue
-            if not m.get("slug") or len(tokens) != 2:
+            end_ts = int(m.get("endDate", 0)) / 1000
+            end_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+            if not (now + timedelta(hours=6) <= end_dt <= deadline + timedelta(days=10)):
                 continue
-            ends = 0.0
-            if m.get("endDate"):
-                try:
-                    ends = datetime.fromisoformat(m["endDate"].replace("Z", "+00:00")).timestamp()
-                except Exception:
-                    ends = 0.0
-            bb, ba = m.get("bestBid"), m.get("bestAsk")  # YES book (gamma GET)
-            if bb is None or ba is None:
+            bid, ask = extract_bid_ask(m)
+            if bid is None or ask is None:
                 continue
-            books_side = {"YES": (float(bb), float(ba)),
-                          "NO": (round(1 - float(ba), 4), round(1 - float(bb), 4))}
-            for side, token in zip(("YES", "NO"), tokens):
-                sym = contract_symbol(m["slug"], side, token)
-                if sym in listed:
-                    bid, ask = books_side[side]
-                    found[sym] = {"token": token, "volume": float(m.get("volume24hr") or 0),
-                                  "ends_at": ends, "bid": bid, "ask": ask}
-        if len(markets) < 100:
-            break
-    # Books come from gamma bestBid/bestAsk (GET): POST clob /books is
-    # blocked in this environment; NO book is the complement of YES.
-    rows = [{**c, "symbol": sym, "spread": round(c["ask"] - c["bid"], 4)}
-            for sym, c in found.items()]
-    def pick(ask_min, end_max):
-        sel = [r for r in rows if ask_min <= r["ask"] <= ASK_MAX
-               and r["spread"] <= MAX_SPREAD and r["bid"] >= ask_min - 0.02
-               and now + 6 * 3600 <= r["ends_at"] <= end_max]
-        # one side per event: keep the favorite (higher ask)
-        by_event = {}
-        for r in sel:
-            ev = re.sub(r"_(YES|NO)\.POLYMARKET$", "", r["symbol"])
-            if ev not in by_event or r["ask"] > by_event[ev]["ask"]:
-                by_event[ev] = r
-        sel = sorted(by_event.values(), key=lambda r: (-r["volume"], r["spread"]))
-        return sel
-    sel = pick(ASK_MIN, DEADLINE_TS)          # resolve inside the window
-    if len(sel) < 14:                          # relax: wider band, end <=10d past
-        global ASK_MAX
-        ASK_MAX = 0.985
-        sel = pick(0.82, DEADLINE_TS + 10 * 86400)
-    return sel[:MAX_POSITIONS]
+            spread = ask - bid
+            if not (0.82 <= ask <= 0.985 and spread <= 0.04):
+                continue
+            relaxed.append({
+                "market": m,
+                "bid": bid,
+                "ask": ask,
+                "spread": spread,
+                "volume": m.get("volume24hr", 0),
+            })
+        relaxed.sort(key=lambda x: (-x["volume"], x["spread"]))
+        candidates = relaxed[:min_candidates]
+    else:
+        candidates = candidates[:min_candidates]
+    return candidates
 
+# ---------------------------------------------------------------------------
+# Compute order size – $400 gross cap, max 10 % equity, qty rounded down to 0.01
+# ---------------------------------------------------------------------------
+def compute_qty(equity, ask):
+    max_gross = min(400, equity * 0.10)
+    qty = int((max_gross / ask) * 100) / 100.0
+    return qty
 
-class Seq:
-    def __init__(self, path: str):
-        self.path = Path(path)
-        try:
-            self.n = int(self.path.read_text().strip())
-        except Exception:
-            self.n = int(time.time())
-    def next(self) -> int:
-        self.n += 1
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(str(self.n))
-        return self.n
+# ---------------------------------------------------------------------------
+# Main execution
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Predicted Predictions trading bot")
+    parser.add_argument("--live", action="store_true", help="actually place BUY orders")
+    parser.add_argument("--close", action="store_true", help="close held positions")
+    args = parser.parse_args()
 
+    # 1️⃣ Account snapshot
+    acct = curl("GET", ACCOUNT_URL)
+    equity = float(acct.get("equity", 0))
+    print(f"Equity: ${equity:,.2f}")
 
-def account_positions(api_key: str):
-    code, acct = curl_json(BASE + "/v1/account", api_key=api_key)
-    if code != 200:
-        raise RuntimeError(f"account HTTP {code}")
-    equity = float(acct.get("equity") or 0)
-    code, pos = curl_json(BASE + "/v1/positions", api_key=api_key)
-    positions = {}
-    if code == 200:
-        for item in pos.get("items", []):
-            positions[str(item["symbol"])] = (float(item.get("qty") or 0), str(item.get("qty") or "0"))
-    return equity, positions
-
-
-def place(api_key, commit8, seq, body):
-    body["client_order_id"] = f"mf1.{commit8}.{seq.next()}"
-    code, data = curl_json(BASE + "/v1/orders", "POST", body, api_key=api_key)
-    status = ((data.get("order") or {}).get("status") if isinstance(data, dict) else None)
-    print(f"  {body['side']} {body['symbol']} id={body['client_order_id']} HTTP {code} status={status}")
-    if code not in (200, 201, 202):
-        print(f"    refused: {str(data)[:250]}", file=sys.stderr)
-    return code in (200, 201, 202)
-
-
-def close_all(api_key, commit8, seq, positions):
-    n = 0
-    for sym, (qty, qty_text) in positions.items():
-        if qty > 0 and sym.endswith(".POLYMARKET"):
-            if place(api_key, commit8, seq, {
-                    "symbol": sym, "asset_class": "prediction", "side": "sell",
-                    "type": "market", "qty": qty_text, "time_in_force": "gtc"}):
-                n += 1
-    print(f"close orders accepted: {n}")
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--live", action="store_true")
-    ap.add_argument("--close", action="store_true")
-    args = ap.parse_args()
-    api_key = os.environ.get("CT_API_KEY", "").strip()
-    if not api_key:
-        print("CT_API_KEY required", file=sys.stderr); return 1
-    commit8 = os.environ.get("RACE_COMMIT8", "").strip().lower()
-    if (args.live or args.close) and not re.fullmatch(r"[0-9a-f]{8}", commit8):
-        print("RACE_COMMIT8 (8 hex, final submitted commit) required for live/close", file=sys.stderr)
-        return 1
-    seq = Seq(os.environ.get("SEQ_FILE", os.path.expanduser("~/.predicted-predictions-seq")))
-    equity, positions = account_positions(api_key)
-    held = {s: q for s, (q, _) in positions.items() if q > 0}
-    print(f"equity ${equity:,.2f} held={len(held)} mode={'close' if args.close else 'live' if args.live else 'dry-run'}")
+    # 2️⃣ Held positions (for close mode & to avoid duplicates)
+    held = {}
     if args.close:
-        close_all(api_key, commit8, seq, positions); return 0
-    if equity < STOP_EQUITY:
-        print(f"STOP: equity below ${STOP_EQUITY:,.0f}")
-        if args.live:
-            close_all(api_key, commit8, seq, positions)
-        return 0
-    if equity < NO_NEW_BUYS_BELOW:
-        print("no new buys: equity below threshold"); return 0
-    picks = candidates(api_key)
-    gross_cap = equity * GROSS_CAP_FRAC
-    planned = 0.0
-    print(f"candidates {len(picks)} (ask {ASK_MIN}-{ASK_MAX}, spread<={MAX_SPREAD}, "
-          f"${PER_POSITION_USD:.0f}/pos, gross cap ${gross_cap:,.0f})")
-    for r in picks:
-        if r["symbol"] in held:
-            print(f"  hold {r['symbol']} ask={r['ask']:.3f}"); continue
-        if planned + PER_POSITION_USD > gross_cap:
-            print("  gross cap reached"); break
-        qty = math.floor((PER_POSITION_USD / r["ask"]) * 100) / 100
+        pos = curl("GET", POSITIONS_URL)
+        for p in pos.get("results", []):
+            symbol = p.get("symbol")
+            held[symbol] = p
+        print(f"Held positions: {len(held)}")
+
+    # 3️⃣ Market data
+    now = datetime.now(timezone.utc)
+    deadline = datetime.fromisoformat("2027-01-02T23:47:00+00:00")
+    gamma_markets = fetch_gamma_markets()
+    candidates = select_candidates(gamma_markets, now, deadline)
+    print(f"Selected {len(candidates)} candidate markets")
+
+    orders = []
+    seq = next_seq()
+    for cand in candidates:
+        m = cand["market"]
+        # Determine token side (choose side with higher ask)
+        bid, ask = cand["bid"], cand["ask"]
+        token = "YES" if ask > bid else "NO"
+        symbol = make_symbol(m.get("name", "UNKNOWN"), token)
+        if symbol in held:
+            continue
+        qty = compute_qty(equity, ask)
         if qty < 5:
             continue
-        planned += qty * r["ask"]
-        ends = datetime.fromtimestamp(r["ends_at"], timezone.utc).strftime("%m-%d %H:%M")
-        print(f"  buy {qty:.2f} {r['symbol']} @<={r['ask']:.3f} bid={r['bid']:.3f} "
-              f"vol24=${r['volume']:,.0f} ends {ends}UTC")
-        if args.live:
-            place(api_key, commit8, seq, {
-                "symbol": r["symbol"], "asset_class": "prediction", "side": "buy",
-                "type": "limit", "qty": f"{qty:.2f}", "limit_price": f"{r['ask']:.3f}",
-                "time_in_force": "gtc"})
-    print(f"planned new gross ${planned:,.0f}")
-    return 0
+        if equity < 99700:
+            print("Equity below threshold – aborting buys")
+            break
+        order = {
+            "symbol": symbol,
+            "qty": qty,
+            "price": ask,
+            "side": "buy",
+            "type": "limit",
+            "time_in_force": "gtc",
+            "asset_class": "prediction",
+            "client_order_id": f"mf1.{RACE_COMMIT8}.{seq}",
+        }
+        orders.append(order)
+        seq += 1
+        print(f"Planned BUY {symbol} qty={qty} @ {ask:.3f}")
 
+    # Close mode – sell all held positions if equity low
+    if args.close:
+        for symbol, pos in held.items():
+            qty = float(pos.get("qty", 0))
+            if qty <= 0:
+                continue
+            order = {
+                "symbol": symbol,
+                "qty": qty,
+                "price": None,
+                "side": "sell",
+                "type": "market",
+                "asset_class": "prediction",
+                "client_order_id": f"mf1.{RACE_COMMIT8}.{seq}",
+            }
+            orders.append(order)
+            seq += 1
+            print(f"Planned SELL {symbol} qty={qty}")
+
+    # 4️⃣ Execute if live
+    if args.live:
+        for o in orders:
+            payload = {
+                "symbol": o["symbol"],
+                "qty": o["qty"],
+                "side": o["side"],
+                "type": o["type"],
+                "asset_class": o["asset_class"],
+                "client_order_id": o["client_order_id"],
+            }
+            if o["type"] == "limit":
+                payload["limit_price"] = round(o["price"], 3)
+            resp = curl("POST", ORDERS_URL, payload)
+            print(f"Order response: {resp}")
+    else:
+        print("Dry‑run mode – no orders submitted")
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
