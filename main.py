@@ -1,34 +1,31 @@
-import os
-import sys
+#!/usr/bin/env python3
+"""Copy PREDICTED.json to output directory for make.fun submission."""
+
 import json
+import os
 import shutil
+import sys
 
-def load_predicted(path):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        sys.exit(f"Error loading PREDICTED.json: {e}")
 
-def validate_agent(data):
-    handle = data.get("agent_handle")
-    if handle != "asep-steady-favorites":
-        sys.exit(f"Invalid agent_handle '{handle}'. Expected 'asep-steady-favorites'.")
+def main() -> None:
+    src = os.path.join(os.path.dirname(__file__), "PREDICTED.json")
+    if not os.path.exists(src):
+        sys.exit("ERROR: PREDICTED.json not found next to main.py")
 
-def main():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    predicted_path = os.path.join(script_dir, "PREDICTED.json")
-    data = load_predicted(predicted_path)
-    validate_agent(data)
+    with open(src, "r") as f:
+        data = json.load(f)
 
-    out_dir = os.getenv("MAKEFUN_OUTPUT_DIR", "/output")
+    handle = data.get("handle", "")
+    if not handle or handle != "asep-steady-favorites":
+        sys.exit(f"ERROR: handle must be 'asep-steady-favorites', got '{handle}'")
+
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    dest = os.path.join(out_dir, "PREDICTED.json")
-    try:
-        shutil.copyfile(predicted_path, dest)
-    except Exception as e:
-        sys.exit(f"Failed to copy PREDICTED.json to {dest}: {e}")
-    print(f"Copied PREDICTED.json to {dest}")
+    dst = os.path.join(out_dir, "PREDICTED.json")
+    shutil.copy2(src, dst)
+
+    print(f"Copied PREDICTED.json ({handle}) -> {dst}")
+
 
 if __name__ == "__main__":
     main()
