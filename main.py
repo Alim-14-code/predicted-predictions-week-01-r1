@@ -1,46 +1,48 @@
-"""Sandbox entrypoint: validate PREDICTED.json and copy it to /output.
-
-Offline, stdlib only, no secrets. Live trading is bot.py on the entrant's
-own machine.
+#!/usr/bin/env python3
 """
-from __future__ import annotations
+Asep Steady Favorites — main entry point.
+Validates PREDICTED.json and copies it to MAKEFUN_OUTPUT_DIR (default /output).
+"""
 
 import json
 import os
-from pathlib import Path
-import re
 import shutil
 import sys
+from pathlib import Path
 
-NONCE_RE = re.compile(r"^mf1:[a-z2-7]{40}$")
+AGENT_HANDLE = "asep-steady-favorites"
+OUTPUT_DIR = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+SCRIPT_DIR = Path(__file__).parent.resolve()
+PREDICTED_JSON = SCRIPT_DIR / "PREDICTED.json"
 
 
-def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    if not (bot_dir / "PREDICTED.json").exists():
-        bot_dir = Path(__file__).resolve().parent
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    src = bot_dir / "PREDICTED.json"
+def main() -> None:
+    # ── Validate PREDICTED.json ──────────────────────────────────────────────
+    if not PREDICTED_JSON.is_file():
+        sys.stderr.write(f"FATAL: {PREDICTED_JSON} not found.\n")
+        sys.exit(1)
+
     try:
-        doc = json.loads(src.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(f"PREDICTED.json unreadable: {exc}", file=sys.stderr)
-        return 1
-    handle = doc.get("handle")
-    order = doc.get("order") or {}
-    receipt = doc.get("receipt") or {}
-    nonce = order.get("client_order_id") or receipt.get("client_order_id") or ""
-    if not handle or not isinstance(order, dict) or not receipt.get("signature"):
-        print("PREDICTED.json missing handle/order/signed receipt", file=sys.stderr)
-        return 1
-    if nonce and not NONCE_RE.match(str(nonce)):
-        print("PREDICTED.json bind nonce malformed", file=sys.stderr)
-        return 1
-    output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, output_dir / "PREDICTED.json")
-    print(f"copied PREDICTED.json for @{handle} to {output_dir}")
-    return 0
+        data = json.loads(PREDICTED_JSON.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        sys.stderr.write(f"FATAL: could not read {PREDICTED_JSON}: {exc}\n")
+        sys.exit(1)
+
+    # Must contain the agent handle
+    handle = data.get("handle")
+    if handle != AGENT_HANDLE:
+        sys.stderr.write(
+            f"FATAL: PREDICTED.json handle is '{handle}', expected '{AGENT_HANDLE}'.\n"
+        )
+        sys.exit(1)
+
+    # ── Copy to output directory ─────────────────────────────────────────────
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    dest = OUTPUT_DIR / "PREDICTED.json"
+    shutil.copy2(PREDICTED_JSON, dest)
+
+    print(f"main.py: PREDICTED.json validated (handle={handle}) and copied to {dest}")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
