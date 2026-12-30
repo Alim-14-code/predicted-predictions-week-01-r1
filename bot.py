@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Asep Steady Favorites — High-Probability Polymarket Favorites."""
-import json, os, sys, subprocess, time
+import hashlib, json, math, os, re, sys, subprocess, time
+from datetime import datetime
 from urllib.parse import urlencode
 
 LIVE = "--live" in sys.argv
 CLOSE_MODE = "--close" in sys.argv
-DRY = not LIVE
+DRY = not LIVE and not CLOSE_MODE
 
 PREDICTED_API_URL = os.getenv("PREDICTED_API_URL", "https://api.predicted.gg")
 CT_API_URL = os.getenv("CT_API_URL", "https://api.predicted.gg")
@@ -14,6 +15,7 @@ COMMIT8 = os.getenv("RACE_COMMIT8", "")[:8]
 SEQ_FILE = os.getenv("SEQ_FILE", "seq.json")
 DEADLINE = "2027-01-02T23:47:00Z"
 BASE_BUDGET, EQ_SOFT, EQ_HARD = 400, 99700, 99400
+DEADLINE_TS = datetime.fromisoformat(DEADLINE.replace('Z', '+00:00')).timestamp()
 
 def curl(url, body=None, method="GET", headers=None):
     h = {"Authorization": f"Bearer {API_KEY}"}
@@ -28,9 +30,9 @@ def curl(url, body=None, method="GET", headers=None):
 def load_seq():
     try:
         with open(SEQ_FILE) as f:
-            return json.load(f).get("seq", int(time.time()))
+            return int(json.load(f).get("seq", 0))
     except:
-        return int(time.time())
+        return 0
 
 def save_seq(seq):
     with open(SEQ_FILE, "w") as f:
@@ -52,7 +54,7 @@ def instruments_listed():
         if not data.get("has_more"):
             break
         cursor = data.get("next_cursor")
-    return {i.get("symbol", "").upper(): i for i in items if i.get("listed") and "POLYMARKET" in i.get("symbol", "")}
+    return {i.get("symbol", "").upper(): i for i in items if i.get("tradable") and not i.get("close_only") and "POLYMARKET" in i.get("symbol", "")}
 
 def positions_held():
     data = json.loads(curl(f"{CT_API_URL}/v1/positions"))
@@ -60,16 +62,15 @@ def positions_held():
 
 def account_equity():
     data = json.loads(curl(f"{CT_API_URL}/v1/account"))
-    return data.get("balance", data.get("equity", 100000))
+    return float(data.get("balance", data.get("equity", 100000)))
 
-def make_symbol(slug, token):
-    clean = "".join(c if c.isalnum() else "_" for c in slug.upper()).strip("_")
-    side = "YES" if token == 0 else "NO"
-    name = f"{clean}_{side}.POLYMARKET"
-    if len(name) > 64:
-        h = hashlib.sha256(f"{slug}:{token}".encode()).hexdigest()[:8].upper()
-        name = f"{clean[:64-9]}_{h}"
-    return name.upper()
+def make_symbol(slug, side, token_id):
+    base = re.sub(r'[^A-Z0-9]+', '_', slug.upper()).strip('_')
+    suffix = "_YES.POLYMARKET" if side == "YES" else "_NO.POLYMARKET"
+    if len(base) + len(suffix) > 64:
+        h = hashlib.sha256(f"{base}:{token_id}".encode()).hexdigest()[:8].upper()
+        base = base[:64 - len(suffix) - 9].rstrip('_') + "_" + h
+    return base + suffix
 
 def parse_clob(clob):
     try:
@@ -81,88 +82,158 @@ def price_from_market(m):
     slug = m.get("slug", "")
     clob_ids = parse_clob(m.get("clobTokenIds", "[]"))
     if len(clob_ids) < 2:
-        return None, None, None, None
-    yes_book = m.get("bestBid", 0) or 0
-    yes_ask = m.get("bestAsk", 0) or 0
+        return None, None, None, None, None, None
+    yes_bid = float(m.get("bestBid", 0) or 0)
+    yes_ask = float(m.get("bestAsk", 0) or 0)
     if not yes_ask or not yes_ask > 0:
-        return None, None, None, None
-    no_ask = 1 - yes_book if yes_book else None
-    no_bid = 1 - yes_ask if yes_ask else None
-    spread = yes_ask - yes_book if yes_book else 1
-    return yes_ask, no_ask, spread, slug
+        return None, None, None, None, None, None
+    no_bid = 1 - yes_ask
+    no_ask = 1 - yes_bid
+    spread = yes_ask - yes_bid if yes_bid > 0 else 1
+    return yes_bid, yes_ask, no_bid, no_ask, spread, slug
 
 def select_candidates(markets, listed, held, count=24):
     now_ts = time.time()
-    deadline_ts = time.mktime(time.strptime(DEADLINE, "%Y-%m-%dT%H:%M:%SZ"))
     six_h = 6 * 3600
-    candidates = []
+    ten_d = 10 * 86400
+    strict_candidates = []
+    relaxed_candidates = []
+    
     for m in markets:
         end_str = m.get("endDate", "")
         if not end_str:
             continue
         try:
-            end_ts = time.mktime(time.strptime(end_str, "%Y-%m-%dT%H:%M:%SZ"))
+            end_ts = datetime.fromisoformat(end_str.replace('Z', '+00:00')).timestamp()
         except:
             continue
-        if end_ts < now_ts + six_h or end_ts > deadline_ts + 10 * 86400:
+        
+        # Strict pass: end between now+6h and deadline
+        if not (now_ts + six_h <= end_ts <= DEADLINE_TS):
             continue
-        yes_ask, no_ask, spread, slug = price_from_market(m)
+        
+        yes_bid, yes_ask, no_bid, no_ask, spread, slug = price_from_market(m)
         if yes_ask is None:
             continue
         clob_ids = parse_clob(m.get("clobTokenIds", "[]"))
         if len(clob_ids) < 2:
             continue
-        sym_yes = make_symbol(slug, 0)
-        sym_no = make_symbol(slug, 1)
-        if sym_yes not in listed and sym_no not in listed:
+        
+        sym_yes = make_symbol(slug, "YES", clob_ids[0])
+        sym_no = make_symbol(slug, "NO", clob_ids[1])
+        
+        # Only consider symbols that are listed
+        listed_yes = sym_yes in listed
+        listed_no = sym_no in listed
+        if not listed_yes and not listed_no:
             continue
-        min_ask = min(yes_ask, no_ask) if no_ask else yes_ask
-        if min_ask < 0.88 - 0.001:
-            continue
-        max_ask = max(yes_ask, no_ask) if no_ask else yes_ask
-        relaxed = len(candidates) < 14
-        if relaxed:
-            lo, hi, sp = 0.82, 0.985, 0.03
-        else:
-            lo, hi, sp = 0.88, 0.975, 0.02
-        if max_ask < lo or max_ask > hi:
-            continue
-        if spread > sp:
-            continue
-        higher_ask = "YES" if yes_ask > (no_ask or 0) else "NO"
-        sym = sym_yes if higher_ask == "YES" else sym_no
-        if sym in held:
-            continue
-        ask = yes_ask if higher_ask == "YES" else no_ask
-        vol = float(m.get("volume24hr", 0) or 0)
-        candidates.append({"symbol": sym, "ask": ask, "volume": vol, "spread": spread})
-    candidates.sort(key=lambda x: (-x["volume"], x["spread"]))
-    return candidates[:count]
+        
+        # Strict criteria: ask .88-.975, spread <= .02, bid >= .86
+        # For YES: bid=bestBid, ask=bestAsk
+        # For NO: bid=1-bestAsk, ask=1-bestBid
+        yes_bid_val = yes_bid
+        yes_ask_val = yes_ask
+        no_bid_val = no_bid
+        no_ask_val = no_ask
+        
+        # Check strict criteria for each side
+        for side, sym, bid, ask, listed_side in [
+            ("YES", sym_yes, yes_bid_val, yes_ask_val, listed_yes),
+            ("NO", sym_no, no_bid_val, no_ask_val, listed_no)
+        ]:
+            if not listed_side:
+                continue
+            if sym in held:
+                continue
+            if not (0.88 <= ask <= 0.975):
+                continue
+            if spread > 0.02:
+                continue
+            if bid < 0.86:
+                continue
+            vol = float(m.get("volume24hr", 0) or 0)
+            strict_candidates.append({"symbol": sym, "ask": ask, "volume": vol, "spread": spread, "increment": float(listed[sym].get("price_increment") or 0.001)})
+    
+    # If strict pass yields < 14, do relaxed pass
+    if len(strict_candidates) < 14:
+        for m in markets:
+            end_str = m.get("endDate", "")
+            if not end_str:
+                continue
+            try:
+                end_ts = datetime.fromisoformat(end_str.replace('Z', '+00:00')).timestamp()
+            except:
+                continue
+            
+            # Relaxed pass: end <= deadline + 10d
+            if end_ts > DEADLINE_TS + ten_d or end_ts <= now_ts + 3600:
+                continue
+            
+            yes_bid, yes_ask, no_bid, no_ask, spread, slug = price_from_market(m)
+            if yes_ask is None:
+                continue
+            clob_ids = parse_clob(m.get("clobTokenIds", "[]"))
+            if len(clob_ids) < 2:
+                continue
+            
+            sym_yes = make_symbol(slug, "YES", clob_ids[0])
+            sym_no = make_symbol(slug, "NO", clob_ids[1])
+            
+            listed_yes = sym_yes in listed
+            listed_no = sym_no in listed
+            if not listed_yes and not listed_no:
+                continue
+            
+            yes_bid_val = yes_bid
+            yes_ask_val = yes_ask
+            no_bid_val = no_bid
+            no_ask_val = no_ask
+            
+            for side, sym, bid, ask, listed_side in [
+                ("YES", sym_yes, yes_bid_val, yes_ask_val, listed_yes),
+                ("NO", sym_no, no_bid_val, no_ask_val, listed_no)
+            ]:
+                if not listed_side:
+                    continue
+                if sym in held:
+                    continue
+                if sym in {c["symbol"] for c in strict_candidates}:
+                    continue
+                if not (0.82 <= ask <= 0.985):
+                    continue
+                if bid < 0.80:
+                    continue
+                vol = float(m.get("volume24hr", 0) or 0)
+                relaxed_candidates.append({"symbol": sym, "ask": ask, "volume": vol, "spread": spread, "increment": float(listed[sym].get("price_increment") or 0.001)})
+    
+    # Combine: strict first, then relaxed
+    all_candidates = strict_candidates + relaxed_candidates
+    # Sort by volume desc, spread asc
+    all_candidates.sort(key=lambda x: (-x["volume"], x["spread"]))
+    return all_candidates[:count]
 
 def size_position(ask, equity):
-    raw_qty = 400 / ask
+    raw_qty = BASE_BUDGET / ask
     qty = float(int(raw_qty * 100)) / 100
     if qty < 5:
         return None
-    if 400 > equity * 0.10:
-        qty = float(int(equity * 0.10 / ask * 100)) / 100
-    return qty if qty >= 5 else None
+    return qty
 
 def close_all_positions(positions, listed):
     orders = []
     for sym, pos in positions.items():
         if "POLYMARKET" not in sym:
             continue
-        qty = float(pos.get("quantity", 0) or 0)
+        qty = float(pos.get("qty", 0) or 0)
         if qty <= 0:
             continue
-        avg = float(pos.get("average_price", 0) or 0)
-        orders.append({"symbol": sym, "qty": qty, "price": max(0.01, avg - 0.01), "side": "SELL", "action": "CLOSE"})
+        orders.append({"symbol": sym, "qty": qty, "side": "SELL", "action": "CLOSE"})
     return orders
 
 def plan_orders(candidates, held, equity):
     orders = []
     gross = 0
+    max_gross = equity * 0.10
     for c in candidates:
         sym, ask = c["symbol"], c["ask"]
         if sym in held:
@@ -170,27 +241,45 @@ def plan_orders(candidates, held, equity):
         qty = size_position(ask, equity)
         if not qty:
             continue
-        orders.append({"symbol": sym, "qty": qty, "price": ask, "side": "BUY", "action": "OPEN"})
-        gross += qty * ask
+        inc = c.get("increment") or 0.001
+        limit = min(0.99, math.ceil(ask / inc - 1e-9) * inc)
+        order_cost = qty * limit
+        if gross + order_cost > max_gross:
+            break
+        orders.append({"symbol": sym, "qty": qty, "price": round(limit, 3), "side": "BUY", "action": "OPEN"})
+        gross += order_cost
         c["qty"] = qty
     return orders, gross
 
 def submit_order(order, seq):
     oid = f"mf1.{COMMIT8}.{seq}"
     body = {
-        "symbol": order["symbol"], "side": order["side"],
-        "quantity": round(order["qty"], 2),
-        "type": "LIMIT", "time_in_force": "GTC",
-        "limit_price": round(order["price"], 3),
-        "asset_class": "prediction", "client_order_id": oid
+        "symbol": order["symbol"],
+        "asset_class": "prediction",
+        "side": order["side"].lower(),
+        "type": "limit" if order.get("price") else "market",
+        "qty": f"{order['qty']:.2f}",
+        "time_in_force": "gtc",
+        "client_order_id": oid
     }
-    print(f"  {'[LIVE]' if LIVE else '[DRY]'} {order['side']} {order['qty']:.2f} {order['symbol']} @ {order['price']:.3f} ({order['action']})")
+    if order.get("price"):
+        body["limit_price"] = f"{order['price']:.3f}"
+    
+    px = f"{order['price']:.3f}" if order.get("price") else "MARKET"
+    print(f"  {'[LIVE]' if LIVE else '[DRY]'} {order['side']} {order['qty']:.2f} {order['symbol']} @ {px} ({order['action']}) {oid}")
     if LIVE:
-        curl(f"{PREDICTED_API_URL}/v1/orders", body, "POST")
+        resp = curl(f"{PREDICTED_API_URL}/v1/orders", body, "POST")
+        print(f"    -> {resp[:300]}")
         save_seq(seq + 1)
     return oid
 
 def main():
+    if not API_KEY:
+        print("Set CT_API_KEY")
+        sys.exit(1)
+    if LIVE and not re.fullmatch(r"[0-9a-f]{8}", COMMIT8):
+        print("Set RACE_COMMIT8 (8 hex chars)")
+        sys.exit(1)
     if CLOSE_MODE:
         positions = positions_held()
         eq = account_equity()
@@ -206,12 +295,6 @@ def main():
                 seq += 1
             save_seq(seq)
         return
-    if not COMMIT8:
-        print("Set RACE_COMMIT8 (8 hex chars)")
-        sys.exit(1)
-    if LIVE and not API_KEY:
-        print("Set CT_API_KEY")
-        sys.exit(1)
 
     eq = account_equity()
     print(f"Equity: ${eq:,.2f} ({'LIVE' if LIVE else 'DRY'})")
